@@ -271,6 +271,9 @@ legend{padding:0}
 /* ===== PASTE YOUR SUPABASE DETAILS HERE (Project Settings > API) ===== */
 const SUPABASE_URL='https://YOUR-PROJECT.supabase.co';
 const SUPABASE_ANON_KEY='YOUR-ANON-PUBLIC-KEY';
+/* The one shared login. Create this same email in Supabase (Authentication > Users > Add user)
+   and keep it in the app_staff list in database-setup.sql. The password lives only in Supabase. */
+const LOGIN_EMAIL='admin@taraindustries.in';
 </script>
 <script>
 {
@@ -312,7 +315,12 @@ const db=window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY);
 const toRow=b=>({id:b.id,type:b.type,bill_date:b.date,party:b.party,bill_no:b.bill,amount:b.amount,days:b.days,status:b.status,paid:b.paid,paid_on:b.paidOn||null});
 const fromRow=r=>({id:r.id,type:r.type,date:r.bill_date,party:r.party,bill:r.bill_no,amount:+r.amount,days:+r.days,status:r.status,paid:+r.paid,paidOn:r.paid_on||''});
 const store={
-  async load(){const{data,error}=await db.from('bills').select('*').order('bill_date');if(error)throw error;return data.map(fromRow)},
+  /* Supabase returns at most 1000 rows per request, so read in pages */
+  async load(){
+    const all=[];
+    for(let i=0;;i+=1000){const{data,error}=await db.from('bills').select('*').order('bill_date').order('id').range(i,i+999);if(error)throw error;all.push(...data);if(data.length<1000)break}
+    return all.map(fromRow)
+  },
   /* sends only what changed: new or edited bills are upserted, removed ones deleted */
   async sync(old,next){
     const was=new Map(old.map(b=>[b.id,JSON.stringify(toRow(b))])),keep=new Set(next.map(b=>b.id));
@@ -422,11 +430,19 @@ function toast(msg,label,fn){
 }
 /* screen updates at once; if the database refuses, the true data is reloaded */
 let queue=Promise.resolve();
-function push(old,next){queue=queue.then(()=>store.sync(old,next)).catch(async e=>{toast('Not saved: '+(e.message||'check your connection'),'Reload',refresh);await refresh()})}
-async function refresh(){try{bills=await store.load();if(!$('#dlg').open&&!isOpen())render()}catch(e){toast('Could not load bills: '+e.message,'Retry',refresh)}}
+const why=e=>e?.code==='23505'?'that bill number is already saved':e?.code==='23514'?'a value was not allowed':e?.code==='42501'?'this login is not allowed to change bills':(e?.message||'check your connection');
+function push(old,next){queue=queue.then(()=>store.sync(old,next)).catch(e=>{toast('Not saved: '+why(e),'Reload',refresh);return load()})}
+async function load(){try{bills=await store.load();if(!$('#dlg').open&&!isOpen())render()}catch(e){toast('Could not load bills: '+why(e),'Retry',refresh)}}
+/* waits for pending saves first, so a reload never shows older data than the screen */
+const refresh=()=>queue.then(load);
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 function commit(next,msg,fresh,action){
   const old=bills;bills=next;render(fresh);push(old,next);
-  action?toast(msg,...action):toast(msg,'Undo',()=>{const cur=bills;bills=old;render();push(cur,old)});
+  if(action)return toast(msg,...action);
+  /* undo puts back only the bills this action touched, never other people's later changes */
+  const was=new Map(old.map(b=>[b.id,b])),now=new Map(next.map(b=>[b.id,b]));
+  const hit=new Set([...was.keys(),...now.keys()].filter(id=>!same(was.get(id),now.get(id))));
+  toast(msg,'Undo',()=>{const cur=bills,back=cur.filter(b=>!hit.has(b.id)).concat(old.filter(b=>hit.has(b.id)));bills=back;render();push(cur,back)});
 }
 async function remove(id){
   const el=$(`#list .row[data-id="${CSS.escape(id)}"]`),b=bills.find(x=>x.id===id);
@@ -484,9 +500,12 @@ function save(){
   if(days===''||!Number.isInteger(+days)||+days<0||+days>3650)E.fDays='Enter whole days, 0 or more';
   if(s==='part'&&!(pd>0))E.fPaid='Enter the amount paid';
   else if(s==='part'&&pd>=amount)E.fPaid='Must be less than the bill amount. If all is paid, choose Fully paid.';
+  const party=$('#fParty').value.trim(),billNo=$('#fBill').value.trim(),lc=x=>x.toLowerCase();
+  if(!E.fBill&&bills.some(x=>x.id!==editing?.id&&x.type===type&&lc(x.party)===lc(party)&&lc(x.bill)===lc(billNo)))E.fBill='This bill number is already saved for '+party;
   errs(E);if(Object.keys(E).length)return;
   saving=true;setTimeout(()=>saving=false,400);
-  const b={id:editing?editing.id:'b'+Date.now(),type,date:$('#fDate').value,party:$('#fParty').value.trim(),bill:$('#fBill').value.trim(),amount,days:+days,status:s,paid:s==='full'?amount:s==='part'?pd:0,paidOn:s==='full'?(editing&&editing.status==='full'?editing.paidOn||'':today()):''};
+  const newId=()=>'b'+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2));
+  const b={id:editing?editing.id:newId(),type,date:$('#fDate').value,party,bill:billNo,amount,days:+days,status:s,paid:s==='full'?amount:s==='part'?pd:0,paidOn:s==='full'?(editing?.status==='full'&&editing.paidOn||today()):''};
   const ed=!!editing;editing=null;closeForm();
   if(!$('#profit').hidden)go('home');
   open=type;$('#q').value='';
@@ -580,13 +599,14 @@ $('#lB').addEventListener('click',async()=>{
   if(error){$('#lM').textContent=error.message==='Invalid login credentials'?'Wrong email or password':error.message;return}
   $('#lP').value='';
 });
-$('#out').addEventListener('click',()=>db.auth.signOut());
+$('#out').addEventListener('click',async()=>{await queue;db.auth.signOut()}); /* finish saving first */
 let signedIn=false;
-db.auth.onAuthStateChange(async(ev,session)=>{
+/* Supabase can lock up if its own calls are awaited inside this callback, so the work runs just after it */
+db.auth.onAuthStateChange((ev,session)=>setTimeout(async()=>{
   const now=!!session;$('#who').textContent=now?'Signed in as '+session.user.email:'';
   if(now&&!signedIn){signedIn=true;if(L.open)L.close();$('#sync').hidden=false;await refresh();$('#sync').hidden=true}
-  if(!now){signedIn=false;bills=[];render();if(!L.open)L.showModal()}
-});
+  if(!now){signedIn=false;bills=[];render();if(!L.open){$('#lE').value||=LOGIN_EMAIL;L.showModal();$('#lP').focus()}}
+},0));
 /* due days move on their own when the date changes */
 function tick(){if(day!==today()){day=today();if(preset!=='custom')setPreset(preset);if(!$('#dlg').open&&!isOpen())render()}}
 setInterval(tick,30000);document.addEventListener('visibilitychange',()=>{tick();if(!document.hidden&&signedIn)refresh()}); /* picks up other staff's changes */
